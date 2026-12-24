@@ -9,11 +9,15 @@ yarn-error.log*
 
 # Environment files (IMPORTANT - protects API keys)
 .env
+.env.local
 server/.env
 *.env.local
 *.env.development.local
 *.env.test.local
 *.env.production.local
+
+# Vercel
+.vercel/
 
 # Build outputs
 build/

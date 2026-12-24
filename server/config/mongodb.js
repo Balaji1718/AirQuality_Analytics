@@ -1,12 +1,23 @@
 const mongoose = require('mongoose');
 
 let isConnected = false;
+let connectionPromise = null;
+let listenersAttached = false;
 
 /**
  * Connect to MongoDB using Mongoose.
+ * Reuses an existing connection or in-flight promise (serverless-safe).
  * Fails gracefully without crashing the server if MONGODB_URI is missing or unreachable.
  */
 async function connectMongoDB() {
+  if (isMongoConnected()) {
+    return true;
+  }
+
+  if (connectionPromise) {
+    return connectionPromise;
+  }
+
   const uri = process.env.MONGODB_URI;
 
   if (!uri) {
@@ -15,16 +26,8 @@ async function connectMongoDB() {
     return false;
   }
 
-  try {
-    const conn = await mongoose.connect(uri, {
-      maxPoolSize: 10,
-      serverSelectionTimeoutMS: 15000,
-      socketTimeoutMS: 45000,
-    });
-
-    isConnected = conn.connection.readyState === 1;
-    console.log(`✅ MongoDB connected successfully to database: "${conn.connection.name}"`);
-
+  if (!listenersAttached) {
+    listenersAttached = true;
     mongoose.connection.on('error', (err) => {
       console.error('❌ MongoDB runtime error:', err.message);
       isConnected = false;
@@ -39,13 +42,28 @@ async function connectMongoDB() {
       console.log('🔄 MongoDB reconnected.');
       isConnected = true;
     });
-
-    return true;
-  } catch (err) {
-    console.error('❌ Failed to connect to MongoDB:', err.message);
-    isConnected = false;
-    return false;
   }
+
+  connectionPromise = mongoose.connect(uri, {
+    maxPoolSize: process.env.VERCEL ? 5 : 10,
+    serverSelectionTimeoutMS: process.env.VERCEL ? 8000 : 15000,
+    socketTimeoutMS: 45000,
+  })
+    .then((conn) => {
+      isConnected = conn.connection.readyState === 1;
+      console.log(`✅ MongoDB connected successfully to database: "${conn.connection.name}"`);
+      return isConnected;
+    })
+    .catch((err) => {
+      console.error('❌ Failed to connect to MongoDB:', err.message);
+      isConnected = false;
+      return false;
+    })
+    .finally(() => {
+      connectionPromise = null;
+    });
+
+  return connectionPromise;
 }
 
 /**

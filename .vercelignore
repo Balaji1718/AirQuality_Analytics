@@ -1,0 +1,12 @@
+.agents
+.claude
+.github
+artifacts
+docs
+server/tests
+server/.env
+client/build
+node_modules
+client/node_modules
+server/node_modules
+*.log

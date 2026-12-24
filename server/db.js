@@ -1,12 +1,18 @@
-﻿const { Pool } = require('pg');
+﻿const { Pool, types } = require('pg');
 
 // Neon PostgreSQL connection pool
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
   ssl: process.env.DATABASE_URL?.includes('neon.tech') ? { rejectUnauthorized: false } : false,
-  max: 20,
+  max: process.env.VERCEL ? 5 : 20,
   idleTimeoutMillis: 30000,
   connectionTimeoutMillis: 10000,
+  // The legacy timestamp columns contain UTC wall times, independent of host timezone.
+  types: { getTypeParser: (oid, format) => {
+    if (oid === 1114) return value => new Date(value.replace(' ', 'T') + 'Z');
+    if (oid === 1082) return value => new Date(value + 'T00:00:00Z');
+    return types.getTypeParser(oid, format);
+  } },
 });
 
 // Test database connection
@@ -100,33 +106,9 @@ async function initializeTables() {
       await client.query(indexQueries);
       
     } else {
-      // Table exists but needs migration to generated column
-      console.log('🔄 Migrating existing table to use generated recorded_hour...');
-      
-      if (existingColumns.includes('recorded_hour')) {
-        // Drop the old recorded_hour column
-        await client.query('ALTER TABLE air_quality_data DROP COLUMN IF EXISTS recorded_hour CASCADE');
-        console.log('🗑️  Dropped old recorded_hour column');
-      }
-      
-      // Add the new generated column
-      await client.query(`
-        ALTER TABLE air_quality_data 
-        ADD COLUMN recorded_hour TIMESTAMP GENERATED ALWAYS AS (DATE_TRUNC('hour', recorded_at)) STORED
-      `);
-      console.log('✅ Added generated recorded_hour column');
-      
-      // Create indexes
-      const indexQueries = `
-        CREATE UNIQUE INDEX IF NOT EXISTS idx_city_recorded_hour 
-        ON air_quality_data (city, recorded_hour);
-        
-        CREATE INDEX IF NOT EXISTS idx_city_recorded_at ON air_quality_data (city, recorded_at DESC);
-        CREATE INDEX IF NOT EXISTS idx_recorded_at ON air_quality_data (recorded_at DESC);
-      `;
-      
-      await client.query(indexQueries);
-      console.log('✅ Created indexes for generated column');
+      // Schema changes require a separately reviewed migration; never drop columns on startup.
+      client.release();
+      throw new Error('The existing table needs a reviewed migration for recorded_hour. No schema changes were applied.');
     }
     
     client.release();
@@ -151,6 +133,8 @@ async function storeAirQualityData(data) {
     } = data;
     
     const currentTime = new Date(recorded_at || timestamp);
+    const { VERIFIED_SOURCE } = require('./utils/measurementContract');
+    if (data_source !== VERIFIED_SOURCE || !recorded_at || !Number.isFinite(+currentTime)) throw new Error('Only versioned observations with original timestamps may be stored.');
 
     // Use centralized helpers
     const { coerceNumber } = require('./utils/normalize');
@@ -168,7 +152,7 @@ async function storeAirQualityData(data) {
       normalizedCountry = 'India';
       
       // Use validated coordinates if not provided or if provided coordinates are invalid
-      if (!validatedCoords.lat || !validatedCoords.lon) {
+      if (validatedCoords.lat === null || validatedCoords.lon === null) {
         validatedCoords = indianCity.coordinates;
       } else {
         // Validate provided coordinates are reasonable for this city
@@ -194,7 +178,7 @@ async function storeAirQualityData(data) {
       const value = coerceNumber(pollutants[pollutant]);
       if (value !== null && pollutantLimits[pollutant]) {
         const { min, max } = pollutantLimits[pollutant];
-        if (value >= min && value <= max) {
+        if (Number.isFinite(value) && value >= min) {
           validatedPollutants[pollutant] = value;
         } else {
           console.log(`⚠️  Invalid ${pollutant} value: ${value} (expected ${min}-${max}), skipping`);
@@ -218,15 +202,18 @@ async function storeAirQualityData(data) {
       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
       ON CONFLICT (city, recorded_hour)
       DO UPDATE SET
-        aqi = CASE WHEN EXCLUDED.aqi IS NOT NULL THEN EXCLUDED.aqi ELSE air_quality_data.aqi END,
-        pm25 = CASE WHEN EXCLUDED.pm25 IS NOT NULL THEN EXCLUDED.pm25 ELSE air_quality_data.pm25 END,
-        pm10 = CASE WHEN EXCLUDED.pm10 IS NOT NULL THEN EXCLUDED.pm10 ELSE air_quality_data.pm10 END,
-        no2 = CASE WHEN EXCLUDED.no2 IS NOT NULL THEN EXCLUDED.no2 ELSE air_quality_data.no2 END,
-        so2 = CASE WHEN EXCLUDED.so2 IS NOT NULL THEN EXCLUDED.so2 ELSE air_quality_data.so2 END,
-        co = CASE WHEN EXCLUDED.co IS NOT NULL THEN EXCLUDED.co ELSE air_quality_data.co END,
-        o3 = CASE WHEN EXCLUDED.o3 IS NOT NULL THEN EXCLUDED.o3 ELSE air_quality_data.o3 END,
-        temperature = CASE WHEN EXCLUDED.temperature IS NOT NULL THEN EXCLUDED.temperature ELSE air_quality_data.temperature END,
-        humidity = CASE WHEN EXCLUDED.humidity IS NOT NULL THEN EXCLUDED.humidity ELSE air_quality_data.humidity END,
+        country = EXCLUDED.country,
+        latitude = EXCLUDED.latitude,
+        longitude = EXCLUDED.longitude,
+        aqi = EXCLUDED.aqi,
+        pm25 = EXCLUDED.pm25,
+        pm10 = EXCLUDED.pm10,
+        no2 = EXCLUDED.no2,
+        so2 = EXCLUDED.so2,
+        co = EXCLUDED.co,
+        o3 = EXCLUDED.o3,
+        temperature = EXCLUDED.temperature,
+        humidity = EXCLUDED.humidity,
         data_source = EXCLUDED.data_source,
         recorded_at = EXCLUDED.recorded_at
       RETURNING id, city, country, latitude, longitude, recorded_at, recorded_hour
@@ -238,21 +225,20 @@ async function storeAirQualityData(data) {
       validatedCoords.lat, 
       validatedCoords.lon,
       validatedAqi,
-      validatedPollutants.pm25 || null, 
-      validatedPollutants.pm10 || null, 
-      validatedPollutants.no2 || null,
-      validatedPollutants.so2 || null, 
-      validatedPollutants.co || null, 
-      validatedPollutants.o3 || null,
+      validatedPollutants.pm25 ?? null,
+      validatedPollutants.pm10 ?? null,
+      validatedPollutants.no2 ?? null,
+      validatedPollutants.so2 ?? null,
+      validatedPollutants.co ?? null,
+      validatedPollutants.o3 ?? null,
       coerceNumber(weather.temperature), 
       coerceNumber(weather.humidity),
       data_source || api_source, 
-      currentTime
+      currentTime.toISOString()
     ];
 
-    const result = await client.query(upsertQuery, values);
-    
-    client.release();
+    let result;
+    try { result = await client.query(upsertQuery, values); } finally { client.release(); }
     
     const stored = result.rows[0];
     console.log(`✅ Data stored/updated for ${stored.city}, ${stored.country} at ${stored.recorded_at.toISOString()}`);
