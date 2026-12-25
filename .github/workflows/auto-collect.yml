@@ -133,6 +133,7 @@ jobs:
           NEON_DATABASE_URL: ${{ secrets.DATABASE_URL }}
           
           # API Keys (Optional, fallback data available)
+          OPENAQ_API_KEY: ${{ secrets.OPENAQ_API_KEY }}
           WAQI_TOKEN: ${{ secrets.WAQI_TOKEN }}
           OPENWEATHER_API_KEY: ${{ secrets.OPENWEATHER_API_KEY }}
           

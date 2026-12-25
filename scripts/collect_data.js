@@ -1,7 +1,7 @@
 /**
  * Scheduled air-quality data collection script for AirQuality_Analytics.
  * Aligns with server/db.js (air_quality_data table, ON CONFLICT (city, recorded_hour))
- * and uses authenticated OpenAQ v3 (X-API-Key) or WAQI.
+ * and uses authenticated OpenAQ v3 (coordinates + sensorsId mapping).
  */
 
 import { createRequire } from "node:module";
@@ -18,6 +18,78 @@ const POLLUTANT_LIMITS = {
   co: { min: 0, max: 100 },
   o3: { min: 0, max: 500 },
 };
+
+const CITY_COORDINATES = {
+  delhi: { lat: 28.6139, lon: 77.209, country: "India" },
+  mumbai: { lat: 19.076, lon: 72.8777, country: "India" },
+  london: { lat: 51.5074, lon: -0.1278, country: "United Kingdom" },
+  "new york": { lat: 40.7128, lon: -74.006, country: "United States" },
+};
+
+export const CREATE_AIR_QUALITY_DATA_SQL = `
+  CREATE TABLE IF NOT EXISTS air_quality_data (
+    id SERIAL PRIMARY KEY,
+    city VARCHAR(100),
+    country VARCHAR(100),
+    latitude DECIMAL(9,6),
+    longitude DECIMAL(9,6),
+    aqi INTEGER,
+    pm25 DECIMAL(10,2),
+    pm10 DECIMAL(10,2),
+    no2 DECIMAL(10,2),
+    so2 DECIMAL(10,2),
+    co DECIMAL(10,2),
+    o3 DECIMAL(10,2),
+    temperature DECIMAL(5,2),
+    humidity DECIMAL(5,2),
+    data_source VARCHAR(50),
+    recorded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    recorded_hour TIMESTAMP GENERATED ALWAYS AS (DATE_TRUNC('hour', recorded_at)) STORED
+  );
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_city_recorded_hour
+  ON air_quality_data (city, recorded_hour);
+  CREATE INDEX IF NOT EXISTS idx_city_recorded_at ON air_quality_data (city, recorded_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_recorded_at ON air_quality_data (recorded_at DESC);
+`;
+
+export async function ensureAirQualityTable(db) {
+  if (!db || typeof db.query !== "function") {
+    throw new Error("Database client with query() is required");
+  }
+  await db.query(CREATE_AIR_QUALITY_DATA_SQL);
+}
+
+export function resolveCityTarget(city) {
+  const indian = findIndianCity(city);
+  if (indian) {
+    return {
+      city: indian.canonical,
+      country: "India",
+      lat: indian.coordinates.lat,
+      lon: indian.coordinates.lon,
+    };
+  }
+  const known = CITY_COORDINATES[String(city || "").trim().toLowerCase()];
+  if (known) {
+    return {
+      city: String(city).trim(),
+      country: known.country,
+      lat: known.lat,
+      lon: known.lon,
+    };
+  }
+  return null;
+}
+
+export function isStationNearTarget(stationCoords, targetCoords, maxDegDelta = 0.5) {
+  const lat = coerceNumber(stationCoords?.latitude);
+  const lon = coerceNumber(stationCoords?.longitude);
+  if (lat === null || lon === null) return false;
+  return (
+    Math.abs(lat - targetCoords.lat) <= maxDegDelta &&
+    Math.abs(lon - targetCoords.lon) <= maxDegDelta
+  );
+}
 
 export function validateObservation(obs) {
   if (!obs || !obs.city) {
@@ -52,6 +124,9 @@ export function validateObservation(obs) {
     if (val !== null && Number.isFinite(val) && val >= limits.min && val <= limits.max) {
       pollutants[key] = val;
     }
+  }
+  if (Object.keys(pollutants).length === 0) {
+    throw new Error("Observation contains no valid pollutant measurements");
   }
 
   const rawAqi = coerceNumber(obs.aqi);
@@ -109,50 +184,91 @@ export async function fetchOpenAqV3City({
   if (!openaqApiKey) {
     throw new Error("OPENAQ_API_KEY is required for OpenAQ v3");
   }
+  const target = resolveCityTarget(city);
+  if (!target) {
+    return { status: "unsupported_city" };
+  }
+
   const headers = { "X-API-Key": openaqApiKey };
   const locRes = await fetcher(
-    `${baseUrl}/locations?limit=1&city=${encodeURIComponent(city)}`,
+    `${baseUrl}/locations?coordinates=${target.lat},${target.lon}&radius=25000&limit=10`,
     { headers }
   );
   if (!locRes.ok) {
     return { status: "fetch_error", code: locRes.status };
   }
-  const locJson = await locRes.json();
-  const loc = locJson?.results?.[0];
-  if (!loc || !loc.id) {
-    return { status: "no_data" };
+
+  let locJson;
+  try {
+    locJson = await locRes.json();
+  } catch {
+    return { status: "invalid_response" };
+  }
+  if (!locJson || !Array.isArray(locJson.results)) {
+    return { status: "invalid_response" };
   }
 
-  const latestRes = await fetcher(`${baseUrl}/locations/${loc.id}/latest`, { headers });
+  const matchedLoc = locJson.results.find(
+    (loc) =>
+      loc?.id &&
+      Array.isArray(loc.sensors) &&
+      loc.sensors.length > 0 &&
+      isStationNearTarget(loc.coordinates, target)
+  );
+  if (!matchedLoc) {
+    return { status: "no_matching_station" };
+  }
+
+  const sensorParamById = new Map();
+  for (const sensor of matchedLoc.sensors) {
+    const paramName = String(sensor?.parameter?.name || "").toLowerCase();
+    if (sensor?.id !== undefined && paramName) {
+      sensorParamById.set(sensor.id, paramName);
+    }
+  }
+
+  const latestRes = await fetcher(`${baseUrl}/locations/${matchedLoc.id}/latest`, { headers });
   if (!latestRes.ok) {
     return { status: "fetch_error", code: latestRes.status };
   }
-  const latestJson = await latestRes.json();
-  const measurements = latestJson?.results || [];
-  if (measurements.length === 0) {
+
+  let latestJson;
+  try {
+    latestJson = await latestRes.json();
+  } catch {
+    return { status: "invalid_response" };
+  }
+  if (!latestJson || !Array.isArray(latestJson.results)) {
+    return { status: "invalid_response" };
+  }
+  if (latestJson.results.length === 0) {
     return { status: "no_data" };
   }
 
   const pollutants = {};
   let latestTimestamp = null;
-  for (const m of measurements) {
-    const param = String(m?.parameter?.name || m?.parameter || "").toLowerCase();
-    if (param in POLLUTANT_LIMITS && m?.value !== undefined) {
+  for (const m of latestJson.results) {
+    const param = sensorParamById.get(m?.sensorsId);
+    if (param && param in POLLUTANT_LIMITS && m?.value !== undefined) {
       pollutants[param] = m.value;
     }
-    const ts = m?.datetime?.utc || m?.datetime || null;
+    const ts = m?.datetime?.utc || null;
     if (ts && (!latestTimestamp || new Date(ts) > new Date(latestTimestamp))) {
       latestTimestamp = ts;
     }
   }
 
+  if (Object.keys(pollutants).length === 0 || !latestTimestamp) {
+    return { status: "no_data" };
+  }
+
   return {
     status: "ok",
     observation: {
-      city,
-      country: loc?.country?.name || loc?.country?.code || "Unknown",
-      latitude: loc?.coordinates?.latitude ?? null,
-      longitude: loc?.coordinates?.longitude ?? null,
+      city: target.city,
+      country: matchedLoc?.country?.name || target.country,
+      latitude: matchedLoc?.coordinates?.latitude ?? target.lat,
+      longitude: matchedLoc?.coordinates?.longitude ?? target.lon,
       pollutants,
       data_source: "OpenAQ v3",
       recorded_at: latestTimestamp,
@@ -171,6 +287,9 @@ export async function runCollection({
   }
   if (typeof fetcher !== "function") {
     throw new Error("fetch implementation is required");
+  }
+  if (!openaqApiKey) {
+    throw new Error("OPENAQ_API_KEY is required for OpenAQ v3");
   }
 
   const results = [];
@@ -227,6 +346,7 @@ if (isCli) {
     ssl: { rejectUnauthorized: false },
   });
   try {
+    await ensureAirQualityTable(pool);
     const summary = await runCollection({ db: pool });
     console.log("Collection summary:", JSON.stringify(summary));
   } finally {
