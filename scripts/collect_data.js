@@ -1,7 +1,7 @@
 /**
  * Scheduled air-quality data collection script for AirQuality_Analytics.
  * Aligns with server/db.js (air_quality_data table, ON CONFLICT (city, recorded_hour))
- * and uses authenticated OpenAQ v3 (coordinates + sensorsId mapping).
+ * and uses authenticated OpenAQ v3 (coordinates + sensorsId + unit normalization + freshness).
  */
 
 import { createRequire } from "node:module";
@@ -11,12 +11,12 @@ const { coerceNumber } = require("../server/utils/normalize");
 const { findIndianCity, isWithinCityBounds } = require("../server/utils/locationValidator");
 
 const POLLUTANT_LIMITS = {
-  pm25: { min: 0, max: 1000 },
-  pm10: { min: 0, max: 1000 },
-  no2: { min: 0, max: 500 },
-  so2: { min: 0, max: 500 },
-  co: { min: 0, max: 100 },
-  o3: { min: 0, max: 500 },
+  pm25: { min: 0, max: 1000, targetUnit: "ug/m3" },
+  pm10: { min: 0, max: 1000, targetUnit: "ug/m3" },
+  no2: { min: 0, max: 500, targetUnit: "ug/m3" },
+  so2: { min: 0, max: 500, targetUnit: "ug/m3" },
+  co: { min: 0, max: 100, targetUnit: "mg/m3" },
+  o3: { min: 0, max: 500, targetUnit: "ug/m3" },
 };
 
 const CITY_COORDINATES = {
@@ -25,6 +25,45 @@ const CITY_COORDINATES = {
   london: { lat: 51.5074, lon: -0.1278, country: "United Kingdom" },
   "new york": { lat: 40.7128, lon: -74.006, country: "United States" },
 };
+
+export function normalizePollutantUnit(param, value, rawUnit) {
+  const num = coerceNumber(value);
+  if (num === null || !Number.isFinite(num)) return null;
+  const key = String(param || "").toLowerCase();
+  const spec = POLLUTANT_LIMITS[key];
+  if (!spec) return null;
+
+  const unit = String(rawUnit || spec.targetUnit)
+    .trim()
+    .toLowerCase()
+    .replace("µ", "u")
+    .replace("μ", "u")
+    .replace("³", "3");
+
+  let converted = num;
+  if (spec.targetUnit === "ug/m3") {
+    if (unit === "ug/m3" || unit === "ug/m^3") {
+      converted = num;
+    } else if (unit === "mg/m3" || unit === "mg/m^3") {
+      converted = num * 1000;
+    } else {
+      throw new Error(`Incompatible unit "${rawUnit}" for ${key} (expected ug/m3 or mg/m3)`);
+    }
+  } else if (spec.targetUnit === "mg/m3") {
+    if (unit === "mg/m3" || unit === "mg/m^3") {
+      converted = num;
+    } else if (unit === "ug/m3" || unit === "ug/m^3") {
+      converted = num / 1000;
+    } else {
+      throw new Error(`Incompatible unit "${rawUnit}" for ${key} (expected mg/m3 or ug/m3)`);
+    }
+  }
+
+  if (converted < spec.min || converted > spec.max) {
+    return null;
+  }
+  return Number(converted.toFixed(4));
+}
 
 export const CREATE_AIR_QUALITY_DATA_SQL = `
   CREATE TABLE IF NOT EXISTS air_quality_data (
@@ -91,7 +130,14 @@ export function isStationNearTarget(stationCoords, targetCoords, maxDegDelta = 0
   );
 }
 
-export function validateObservation(obs) {
+export function isFreshTimestamp(ts, { now = new Date(), maxAgeHours = 24 } = {}) {
+  const parsed = new Date(ts);
+  if (!ts || !Number.isFinite(parsed.getTime())) return false;
+  const ageMs = now.getTime() - parsed.getTime();
+  return ageMs >= -5 * 60 * 1000 && ageMs <= maxAgeHours * 3600 * 1000;
+}
+
+export function validateObservation(obs, { now = new Date(), maxAgeHours = 24 } = {}) {
   if (!obs || !obs.city) {
     throw new Error("Observation must include city");
   }
@@ -101,6 +147,9 @@ export function validateObservation(obs) {
   const recordedAt = new Date(obs.recorded_at);
   if (!obs.recorded_at || !Number.isFinite(recordedAt.getTime())) {
     throw new Error("Only observations with valid original recorded_at timestamps may be stored");
+  }
+  if (!isFreshTimestamp(obs.recorded_at, { now, maxAgeHours })) {
+    throw new Error(`Stale observation rejected (older than ${maxAgeHours}h): ${obs.recorded_at}`);
   }
 
   let normalizedCity = obs.city;
@@ -119,10 +168,16 @@ export function validateObservation(obs) {
   }
 
   const pollutants = {};
-  for (const [key, limits] of Object.entries(POLLUTANT_LIMITS)) {
-    const val = coerceNumber(obs.pollutants?.[key]);
-    if (val !== null && Number.isFinite(val) && val >= limits.min && val <= limits.max) {
-      pollutants[key] = val;
+  const fieldProvenance = {};
+  for (const key of Object.keys(POLLUTANT_LIMITS)) {
+    const rawEntry = obs.pollutants?.[key];
+    if (rawEntry === undefined || rawEntry === null) continue;
+    const rawVal = typeof rawEntry === "object" ? rawEntry.value : rawEntry;
+    const rawUnit = typeof rawEntry === "object" ? rawEntry.units : undefined;
+    const normalized = normalizePollutantUnit(key, rawVal, rawUnit);
+    if (normalized !== null) {
+      pollutants[key] = normalized;
+      fieldProvenance[key] = obs.data_source;
     }
   }
   if (Object.keys(pollutants).length === 0) {
@@ -131,6 +186,12 @@ export function validateObservation(obs) {
 
   const rawAqi = coerceNumber(obs.aqi);
   const aqi = rawAqi !== null && rawAqi >= 0 && rawAqi <= 500 ? Math.round(rawAqi) : null;
+  if (aqi !== null) fieldProvenance.aqi = obs.data_source;
+
+  const temp = coerceNumber(obs.weather?.temperature);
+  const humidity = coerceNumber(obs.weather?.humidity);
+  if (temp !== null) fieldProvenance.temperature = obs.data_source;
+  if (humidity !== null) fieldProvenance.humidity = obs.data_source;
 
   return {
     city: normalizedCity,
@@ -144,9 +205,10 @@ export function validateObservation(obs) {
     so2: pollutants.so2 ?? null,
     co: pollutants.co ?? null,
     o3: pollutants.o3 ?? null,
-    temperature: coerceNumber(obs.weather?.temperature),
-    humidity: coerceNumber(obs.weather?.humidity),
+    temperature: temp,
+    humidity,
     data_source: obs.data_source,
+    field_provenance: fieldProvenance,
     recorded_at: recordedAt.toISOString(),
   };
 }
@@ -158,20 +220,20 @@ export const UPSERT_AIR_QUALITY_DATA_SQL = `
   ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
   ON CONFLICT (city, recorded_hour)
   DO UPDATE SET
-    country = EXCLUDED.country,
-    latitude = EXCLUDED.latitude,
-    longitude = EXCLUDED.longitude,
-    aqi = EXCLUDED.aqi,
-    pm25 = EXCLUDED.pm25,
-    pm10 = EXCLUDED.pm10,
-    no2 = EXCLUDED.no2,
-    so2 = EXCLUDED.so2,
-    co = EXCLUDED.co,
-    o3 = EXCLUDED.o3,
-    temperature = EXCLUDED.temperature,
-    humidity = EXCLUDED.humidity,
-    data_source = EXCLUDED.data_source,
-    recorded_at = EXCLUDED.recorded_at
+    country = COALESCE(EXCLUDED.country, air_quality_data.country),
+    latitude = COALESCE(EXCLUDED.latitude, air_quality_data.latitude),
+    longitude = COALESCE(EXCLUDED.longitude, air_quality_data.longitude),
+    aqi = COALESCE(EXCLUDED.aqi, air_quality_data.aqi),
+    pm25 = COALESCE(EXCLUDED.pm25, air_quality_data.pm25),
+    pm10 = COALESCE(EXCLUDED.pm10, air_quality_data.pm10),
+    no2 = COALESCE(EXCLUDED.no2, air_quality_data.no2),
+    so2 = COALESCE(EXCLUDED.so2, air_quality_data.so2),
+    co = COALESCE(EXCLUDED.co, air_quality_data.co),
+    o3 = COALESCE(EXCLUDED.o3, air_quality_data.o3),
+    temperature = COALESCE(EXCLUDED.temperature, air_quality_data.temperature),
+    humidity = COALESCE(EXCLUDED.humidity, air_quality_data.humidity),
+    data_source = COALESCE(EXCLUDED.data_source, air_quality_data.data_source),
+    recorded_at = GREATEST(air_quality_data.recorded_at, EXCLUDED.recorded_at)
   RETURNING id, city, country, latitude, longitude, data_source, recorded_at
 `;
 
@@ -180,6 +242,8 @@ export async function fetchOpenAqV3City({
   fetcher = globalThis.fetch,
   openaqApiKey = process.env.OPENAQ_API_KEY || "",
   baseUrl = "https://api.openaq.org/v3",
+  now = new Date(),
+  maxAgeHours = 24,
 }) {
   if (!openaqApiKey) {
     throw new Error("OPENAQ_API_KEY is required for OpenAQ v3");
@@ -219,11 +283,12 @@ export async function fetchOpenAqV3City({
     return { status: "no_matching_station" };
   }
 
-  const sensorParamById = new Map();
+  const sensorMetaById = new Map();
   for (const sensor of matchedLoc.sensors) {
     const paramName = String(sensor?.parameter?.name || "").toLowerCase();
+    const units = sensor?.parameter?.units;
     if (sensor?.id !== undefined && paramName) {
-      sensorParamById.set(sensor.id, paramName);
+      sensorMetaById.set(sensor.id, { name: paramName, units });
     }
   }
 
@@ -248,18 +313,22 @@ export async function fetchOpenAqV3City({
   const pollutants = {};
   let latestTimestamp = null;
   for (const m of latestJson.results) {
-    const param = sensorParamById.get(m?.sensorsId);
-    if (param && param in POLLUTANT_LIMITS && m?.value !== undefined) {
-      pollutants[param] = m.value;
-    }
+    const meta = sensorMetaById.get(m?.sensorsId);
     const ts = m?.datetime?.utc || null;
-    if (ts && (!latestTimestamp || new Date(ts) > new Date(latestTimestamp))) {
+    if (!meta || !(meta.name in POLLUTANT_LIMITS) || m?.value === undefined) {
+      continue;
+    }
+    if (!isFreshTimestamp(ts, { now, maxAgeHours })) {
+      continue;
+    }
+    pollutants[meta.name] = { value: m.value, units: meta.units };
+    if (!latestTimestamp || new Date(ts) > new Date(latestTimestamp)) {
       latestTimestamp = ts;
     }
   }
 
   if (Object.keys(pollutants).length === 0 || !latestTimestamp) {
-    return { status: "no_data" };
+    return { status: "stale_or_empty" };
   }
 
   return {
@@ -281,6 +350,8 @@ export async function runCollection({
   fetcher = globalThis.fetch,
   cities = ["Delhi", "Mumbai", "London", "New York"],
   openaqApiKey = process.env.OPENAQ_API_KEY || "",
+  now = new Date(),
+  maxAgeHours = 24,
 } = {}) {
   if (!db || typeof db.query !== "function") {
     throw new Error("Database client with query() is required");
@@ -294,13 +365,19 @@ export async function runCollection({
 
   const results = [];
   for (const city of cities) {
-    const fetched = await fetchOpenAqV3City({ city, fetcher, openaqApiKey });
+    const fetched = await fetchOpenAqV3City({
+      city,
+      fetcher,
+      openaqApiKey,
+      now,
+      maxAgeHours,
+    });
     if (fetched.status !== "ok") {
       results.push({ city, status: fetched.status, code: fetched.code });
       continue;
     }
 
-    const validated = validateObservation(fetched.observation);
+    const validated = validateObservation(fetched.observation, { now, maxAgeHours });
     const values = [
       validated.city,
       validated.country,
@@ -323,6 +400,7 @@ export async function runCollection({
       city: validated.city,
       status: "stored",
       data_source: validated.data_source,
+      field_provenance: validated.field_provenance,
       recorded_at: validated.recorded_at,
     });
   }
